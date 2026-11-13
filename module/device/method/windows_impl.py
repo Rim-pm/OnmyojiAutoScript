@@ -78,6 +78,16 @@ class Window(Handle):
             setattr(self, attr, now)
             getattr(logger, level)(message)
 
+    def _window_frame_recovered(self, image):
+        """判断 BitBlt 是否已经恢复到可用状态。
+
+        默认只排除纯色空帧；`Screenshot` 会覆盖成「与 ADB 真值帧比对」。
+        虚拟屏下 BitBlt 常常返回**非纯色但失真**的帧（冻结的旧画面、桌面
+        残留、被缩放错位的画面），只看 std 会把坏帧误判成物理屏已恢复，
+        于是刚切过去的 PrintWindow / ADB 兜底立刻又被切回来。
+        """
+        return not is_blank_screenshot(image)
+
     def screenshot_window_background(self):
         """
         后台截屏。
@@ -129,7 +139,7 @@ class Window(Handle):
             if now - getattr(self, '_print_window_recheck_at', 0) > self.PRINT_WINDOW_RECHECK_INTERVAL:
                 self._print_window_recheck_at = now
                 probe = bitblt()
-                if not is_blank_screenshot(probe):
+                if self._window_frame_recovered(probe):
                     self._print_window_fallback = False
                     logger.info('BitBlt screenshot recovered, leaving PrintWindow fallback')
                     imgSrceen = probe

@@ -17,7 +17,8 @@ from module.device.method.windows import Window
 from module.device.method.droidcast import DroidCast
 from module.device.method.scrcpy import Scrcpy
 from module.device.method.nemu_ipc import NemuIpc
-from module.device.method.utils import is_blank_screenshot
+from module.device.method.utils import (is_blank_screenshot, frame_signature,
+                                        frame_similarity, frame_signature_distance)
 from module.exception import RequestHumanTakeover, ScriptError
 from module.logger import logger
 
@@ -36,6 +37,31 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
     FALLBACK_RECHECK_INTERVAL = 60
     # 一次兜底探测失败后的冷却时间
     FALLBACK_PROBE_COOLDOWN = 30
+
+    # ---- 虚拟屏帧校验 ----------------------------------------------------
+    # `is_blank_screenshot` 只认整屏单色。UU 虚拟屏启动模拟器时 BitBlt 还会
+    # 返回「有内容但失真」的帧：冻结的旧画面、桌面残留、被缩放/错位的画面。
+    # 这类帧 std 并不低，页面识别却连续 `Page detect miss`，且不会打出任何
+    # blank/PrintWindow 告警（11-12 御魂3、11-13 御魂2 的卡死会话即如此）。
+    # 用 ADB `screencap`（直接读 Android framebuffer，不受 DWM/虚拟屏影响）
+    # 作为真值帧做结构比对，才能把这一类也捞出来。
+    # 窗口帧与 ADB 真值帧的结构相似度下限，低于它判为窗口通道失真。
+    # 实测：同一画面（含 10px 偏移 / 噪声 / 亮度 / 通道顺序差异）> 0.95；
+    # 缩放裁切 0.80、上下错位 20px 0.86、纯色空帧 0.08、异页面 < 0.55。
+    FRAME_SIMILARITY_THRESHOLD = 0.90
+    # 相邻两帧缩略图的平均绝对差低于此值视为「截图通道没在更新」
+    FRAME_STALL_MAD = 0.4
+    # 连续多少帧几乎不变触发一次真值校验（0.3s/帧时约 6 秒）
+    FRAME_STALL_VERIFY_FRAMES = 20
+    # 稳态下每隔多久做一次真值校验
+    FRAME_VERIFY_INTERVAL = 30
+    # 两次真值校验的最小间隔，ADB 抓帧有成本
+    FRAME_VERIFY_COOLDOWN = 8
+    # 启动后前 N 帧内最多做几次真值校验（虚拟屏问题都发生在启动期）
+    FRAME_VERIFY_START_FRAMES = 30
+    FRAME_VERIFY_START_TRIES = 2
+    # 单次 ADB 真值抓帧超时；校验是旁路探测，必须快速失败
+    FRAME_VERIFY_ADB_TIMEOUT = 3
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -69,13 +95,196 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
         return getattr(self, '_screenshot_method_active', None) \
             or self.config.script.device.screenshot_method
 
+    def _adb_truth_frame(self):
+        """抓一张不受虚拟屏 / DWM 影响的 ADB 真值帧。
+
+        刻意绕开 `screenshot_adb()` 的 retry 装饰器：真值校验是每帧链路上的
+        旁路探测，adb 未就绪时必须快速失败，不能重试到超时把主循环卡死。
+        返回值统一转成 RGB，可直接赋给 self.image。
+
+        Returns:
+            np.ndarray | None: 真值不可用（adb 异常、游戏自身黑屏）时 None
+        """
+        try:
+            data = self.adb_shell(['screencap', '-p'], stream=True,
+                                  timeout=self.FRAME_VERIFY_ADB_TIMEOUT)
+            if not data or len(data) < 500:
+                return None
+            # adb shell 会把数据里的 \n 转成 \r\n / \r\r\n，解码前按需还原，
+            # 与 `screenshot_adb()` 的多方案解码保持一致
+            image = None
+            for candidate in (data, data.replace(b'\r\n', b'\n'),
+                              data.replace(b'\r\r\n', b'\n')):
+                image = cv2.imdecode(np.frombuffer(candidate, np.uint8),
+                                     cv2.IMREAD_COLOR)
+                if image is not None:
+                    break
+            if image is None:
+                return None
+            # imdecode 返回 BGR，项目其它截图链路是 RGB
+            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        except Exception as e:
+            self._log_throttled(
+                '_frame_verify_adb_error_at', 30,
+                f'ADB truth frame unavailable, skip frame verification: {e}')
+            return None
+        if is_blank_screenshot(image):
+            # 游戏自己黑屏 / 还没启动，真值不可用，不能据此判定窗口通道坏了
+            return None
+        return image
+
+    def _frame_matches_adb(self, image):
+        """窗口帧是否与 ADB 真值帧一致。
+
+        Returns:
+            bool | None: None 表示真值不可用、无法判断
+        """
+        truth = self._adb_truth_frame()
+        if truth is None:
+            return None
+        return frame_similarity(image, truth) >= self.FRAME_SIMILARITY_THRESHOLD
+
+    def _window_frame_recovered(self, image):
+        """覆盖 Window 层默认实现：虚拟屏恢复探测必须与真值帧比对。
+
+        `is_blank_screenshot` 会把「非纯色但失真」的虚拟屏帧误判成恢复，
+        导致刚切好的 PrintWindow / ADB 兜底立刻被切回失效通道。真值不可用时
+        保守地认为还没恢复，维持兜底状态。
+        """
+        if is_blank_screenshot(image):
+            return False
+        match = self._frame_matches_adb(image)
+        return False if match is None else match
+
+    def _save_frame_mismatch(self, window_frame, truth_frame):
+        """首次检出失真时留证，便于复盘虚拟屏下 BitBlt 到底拿到了什么。"""
+        now = time.time()
+        if now - getattr(self, '_frame_mismatch_saved_at', 0) < 300:
+            return
+        self._frame_mismatch_saved_at = now
+        try:
+            folder = Path('./log/error') / f'frame_mismatch_{int(now * 1000)}'
+            folder.mkdir(parents=True, exist_ok=True)
+            save_image(window_frame, folder / 'window.png')
+            save_image(truth_frame, folder / 'adb.png')
+            logger.warning(f'Frame mismatch snapshots saved to {folder}')
+        except Exception as e:
+            logger.warning(f'Failed to save frame mismatch snapshots: {e}')
+
+    def _verify_window_frame(self):
+        """虚拟屏启动期的窗口帧校验与自愈。
+
+        触发时机：启动后前若干帧、帧内容长期完全不变、或稳态定时轮询。
+        检出失真后按「PrintWindow → ADB 截图」逐级降级，两者都保持 1280x720
+        的资产坐标空间，不需要重启模拟器。
+        """
+        count = getattr(self, '_screenshot_frame_count', 0)
+        sig = frame_signature(self.image)
+        prev = getattr(self, '_frame_signature_prev', None)
+        stall = getattr(self, '_frame_stall_streak', 0)
+        if sig is not None and prev is not None \
+                and frame_signature_distance(sig, prev) < self.FRAME_STALL_MAD:
+            stall += 1
+        else:
+            stall = 0
+        self._frame_stall_streak = stall
+        self._frame_signature_prev = sig
+
+        now = time.time()
+        last = getattr(self, '_frame_verify_at', 0)
+        start_tries = getattr(self, '_frame_start_verify_count', 0)
+        due = (
+            (count <= self.FRAME_VERIFY_START_FRAMES
+             and start_tries < self.FRAME_VERIFY_START_TRIES)
+            or stall >= self.FRAME_STALL_VERIFY_FRAMES
+            or now - last > self.FRAME_VERIFY_INTERVAL
+        )
+        if not due or (last > 0 and now - last < self.FRAME_VERIFY_COOLDOWN):
+            return
+        stalled = stall >= self.FRAME_STALL_VERIFY_FRAMES
+        self._frame_verify_at = now
+        self._frame_start_verify_count = start_tries + 1
+        self._frame_stall_streak = 0
+
+        truth = self._adb_truth_frame()
+        if truth is None:
+            return
+        similarity = frame_similarity(self.image, truth)
+        truth_distance = frame_signature_distance(self.image, truth)
+        # 窗口帧连续 N 帧几乎完全不动、却又不是 ADB 真值帧的当前画面：截图通道
+        # 冻结在旧的（或被合成器丢弃的）帧上，即便结构相似度仍不低也必须切走。
+        # 两帧完全一致时说明游戏本身就停在静态页面，不切；误切的代价也仅是
+        # 暂时改走 ADB 截图，原通道每隔 FALLBACK_RECHECK_INTERVAL 会再探测。
+        frozen = stalled and truth_distance > self.FRAME_STALL_MAD
+        if similarity >= self.FRAME_SIMILARITY_THRESHOLD and not frozen:
+            return
+
+        window_method = self.screenshot_methods.get('window_background')
+        if not frozen and window_method is not None:
+            # 画面可能恰好在切换 / 过渡动画中：隔一帧再比对一次，避免误降级。
+            # 真实故障（冻结帧、桌面残留、几何错位）在两次抓帧里都会不一致。
+            confirm_truth = self._adb_truth_frame()
+            confirm_window = None
+            try:
+                confirm_window = window_method()
+            except Exception:
+                pass
+            if confirm_truth is not None and confirm_window is not None \
+                    and frame_similarity(confirm_window, confirm_truth) \
+                    >= self.FRAME_SIMILARITY_THRESHOLD:
+                self._log_throttled(
+                    '_frame_verify_transient_at', 30,
+                    'Frame mismatch was transient (page transition), '
+                    'keeping window screenshots', level='info')
+                return
+            # 二次抓到的才是当前帧，后续 PrintWindow 重试与留证都用它
+            if confirm_truth is not None and confirm_window is not None:
+                self.image = confirm_window
+                truth = confirm_truth
+
+        reason = 'stale/frozen frame' if frozen else 'stale or distorted frame'
+        logger.warning(
+            f'Window screenshot differs from ADB truth frame '
+            f'(similarity={similarity:.2f}, distance={truth_distance:.1f}, {reason}); '
+            'virtual/remote display is not giving usable window frames')
+        self._save_frame_mismatch(self.image, truth)
+
+        # 先让 Window 层改走 PrintWindow(PW_RENDERFULLCONTENT)：它绕开桌面合成器，
+        # 且保持与窗口消息点击一致的坐标空间（11-12 已验证虚拟屏下有效）。
+        if window_method is not None and not getattr(self, 'is_desktop_window', False):
+            self._print_window_fallback = True
+            self._print_window_recheck_at = now
+            try:
+                retry = window_method()
+                if not is_blank_screenshot(retry) \
+                        and frame_similarity(retry, truth) >= self.FRAME_SIMILARITY_THRESHOLD:
+                    self.image = retry
+                    logger.warning(
+                        'Switched window screenshots to '
+                        'PrintWindow(PW_RENDERFULLCONTENT)')
+                    return
+            except Exception as e:
+                logger.warning(f'PrintWindow retry failed: {e}')
+
+        # PrintWindow 也救不回来：直接用真值帧并切到 ADB 截图通道
+        self.image = truth
+        self._screenshot_method_active = 'ADB'
+        self._fallback_recheck_at = now
+        logger.warning(
+            'PrintWindow did not recover the frame, switched to ADB screenshot '
+            f'for serial {getattr(self, "serial", "device")}. '
+            f'Original method will be rechecked every '
+            f'{self.FALLBACK_RECHECK_INTERVAL}s')
+
     def _check_frame_health(self):
         """每帧健康检查。
 
         `check_screen_black()` 只在实例生命周期里检查一次（且只认纯黑），
-        虚拟屏中途产生的单色空帧会静默进入页面识别，表现为无限
-        `Page detect miss`。这里逐帧判断，必要时切到 ADB 截图兜底，
-        并在原通道恢复后自动切回。
+        虚拟屏产生的坏帧会静默进入页面识别，表现为无限 `Page detect miss`。
+        这里逐帧判断：
+          1. 纯色空帧 -> 累计到阈值后切 ADB 兜底（原有逻辑）；
+          2. 非纯色但失真的帧 -> 与 ADB 真值帧比对后逐级降级（虚拟屏主因）；
+        并在原通道真正恢复后自动切回。
 
         Returns:
             bool: 当前 self.image 是否为有效帧
@@ -83,6 +292,7 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
         configured = self.config.script.device.screenshot_method
         active = self._active_screenshot_method
         valid = not is_blank_screenshot(self.image)
+        self._screenshot_frame_count = getattr(self, '_screenshot_frame_count', 0) + 1
 
         if active != configured:
             now = time.time()
@@ -91,8 +301,16 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
                 original = self.screenshot_methods.get(configured)
                 if original is not None:
                     try:
-                        if not is_blank_screenshot(original()):
+                        probe = original()
+                        # 虚拟屏下窗口帧可以「非纯色但失真」，只看 std 会把坏帧
+                        # 误判成已恢复，必须在恢复探测里也做真值比对
+                        if configured == 'window_background':
+                            recovered = self._window_frame_recovered(probe)
+                        else:
+                            recovered = not is_blank_screenshot(probe)
+                        if recovered:
                             self._screenshot_method_active = configured
+                            self._print_window_fallback = False
                             logger.info(
                                 f'Screenshot method {configured} recovered, '
                                 f'switching back from {active}')
@@ -102,6 +320,12 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
 
         if valid:
             self._blank_frame_streak = 0
+            # 只有 window_background 走 Windows 桌面合成，才会在虚拟屏下失真；
+            # 桌面客户端没有 ADB 设备，跳过真值校验。
+            if configured == 'window_background' \
+                    and not getattr(self, 'is_desktop', False) \
+                    and not getattr(self, 'is_desktop_window', False):
+                self._verify_window_frame()
             return True
 
         self._blank_frame_streak = getattr(self, '_blank_frame_streak', 0) + 1
@@ -113,16 +337,14 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
         if now - getattr(self, '_fallback_probe_at', 0) < self.FALLBACK_PROBE_COOLDOWN:
             return False
         self._fallback_probe_at = now
-        try:
-            probe = self.screenshot_adb()
-        except Exception as e:
-            logger.warning(f'ADB screenshot fallback failed: {e}')
-            return False
-        if is_blank_screenshot(probe):
-            # 两条通道都是空帧，说明是游戏本身黑屏/未启动，切过去也没意义
+        # 用轻量真值抓帧而不是带 retry 的 screenshot_adb()：兜底探测在每帧
+        # 链路上，adb 未就绪时不能重试到超时把主循环卡死
+        probe = self._adb_truth_frame()
+        if probe is None:
+            # 窗口是空帧，ADB 也拿不到有效帧：游戏本身黑屏/未启动，切过去没意义
             self._log_throttled(
                 '_all_blank_warn_at', 30,
-                'Window and ADB both returned blank frames, '
+                'Window frame is blank and ADB truth frame is unavailable, '
                 'the emulator may be showing a blank screen itself')
             return False
 

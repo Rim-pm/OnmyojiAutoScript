@@ -3,6 +3,7 @@ import re
 import socket
 import time
 
+import cv2
 import numpy as np
 import uiautomator2 as u2
 from adbutils import AdbTimeout
@@ -33,6 +34,64 @@ def is_blank_screenshot(image, threshold=8.0):
         return float(np.std(sample)) < threshold
     except Exception:
         return True
+
+
+# 帧比对统一降采样到这个尺寸：约 1300 个采样点，足以保留页面布局结构，
+# 又能把窗口边框偏移、少量像素噪声和动画造成的细节差异抹平。
+FRAME_SIGNATURE_SIZE = (48, 27)
+
+
+def frame_signature(image, size=FRAME_SIGNATURE_SIZE):
+    """把一帧压成与通道顺序无关的灰度缩略图。
+
+    窗口截图（`_bitmap_to_image`）是 RGB，ADB `screencap` 是 BGR，直接做彩色
+    比对会产生系统性偏差；对前 3 通道求均值再降采样，既抹平通道顺序差异，
+    也让两帧之间零点几秒的动画差异不影响整体结构判断。
+
+    Returns:
+        np.ndarray | None: float32 的 2D 缩略图；无法解析时返回 None
+    """
+    if image is None:
+        return None
+    try:
+        arr = np.asarray(image, dtype=np.float32)
+        if arr.ndim == 3:
+            arr = arr[..., :3].mean(axis=2)
+        elif arr.ndim != 2:
+            return None
+        return cv2.resize(arr, size, interpolation=cv2.INTER_AREA)
+    except Exception:
+        return None
+
+
+def frame_similarity(a, b, size=FRAME_SIGNATURE_SIZE):
+    """两帧的结构相似度，约 1 表示同一画面，<=0 表示内容无关。
+
+    各自减均值后算余弦相似度，对整体亮度/色调偏移不敏感；纯色帧（方差近 0）
+    算不出结构，退化为判断颜色是否接近。虚拟屏下 BitBlt 返回的冻结旧画面、
+    桌面残留、被缩放错位的画面与 ADB 真值帧的相似度会明显低于正常帧。
+    """
+    sa = frame_signature(a, size)
+    sb = frame_signature(b, size)
+    if sa is None or sb is None:
+        return 0.0
+    va = (sa - float(sa.mean())).ravel()
+    vb = (sb - float(sb.mean())).ravel()
+    na = float(np.linalg.norm(va))
+    nb = float(np.linalg.norm(vb))
+    if na < 1e-3 or nb < 1e-3:
+        # 至少一帧近乎纯色：只有颜色也接近才算一致
+        return 1.0 if float(np.mean(np.abs(sa - sb))) < 8 else 0.0
+    return float(np.clip(float(np.dot(va, vb)) / (na * nb), -1.0, 1.0))
+
+
+def frame_signature_distance(a, b, size=FRAME_SIGNATURE_SIZE):
+    """两张缩略图之间的平均绝对差，用于判断截图通道是否停滞（帧完全不动）。"""
+    sa = frame_signature(a, size)
+    sb = frame_signature(b, size)
+    if sa is None or sb is None:
+        return float('inf')
+    return float(np.mean(np.abs(sa - sb)))
 
 
 def is_port_using(port_num):
