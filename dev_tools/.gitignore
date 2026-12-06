@@ -1,1 +1,5 @@
 assets_test.py
+
+# EvoZone 点击日志分析产物（由 evo_click_analysis.py 重新生成，不入库）
+evo_click_points*.csv
+evo_click_report*.html
