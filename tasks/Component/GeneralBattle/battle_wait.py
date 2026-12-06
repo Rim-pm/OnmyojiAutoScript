@@ -159,6 +159,12 @@ class OptionSuccessDefault:
     click_area: tuple[int, int, int, int] | None = None
     # 奖励图标消失后，需要连续多少帧都检测不到才认为领完
     confirm_frames: int = 2
+    # 领奖随机点击的最小间隔（秒）。默认 1.5s 时，点击后奖励图标尚未消失的
+    # 下一帧会立刻再补一次，日志里表现为每轮稳定点 2 次、簇内间隔恒定 1.82s
+    # （限流器放行节拍，并非点错位置后重试）。调大后冗余补点会被吃掉，
+    # 但图标真的没消失、超过该间隔时仍会自动补点，弱网/慢动画兜底保留。
+    # 默认值保持不变，只有显式覆盖的任务受影响。
+    click_interval: float = 1.5
     # 本轮一次点击都没有时，容忍多少帧空画面才把 "Win battle" 判为误报
     mismatch_frames: int = 10
     excludes_1: list[str] = field(default_factory=lambda:
@@ -1271,7 +1277,7 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                 self.appear(self.I_REWARD_GOLD_SNAKE_SKIN)
             )
             if any([_appear_ghost, _appear_reward, _appear_gold, _appear_skin]):
-                if self.click(state.click_stage_2, interval=1.5):
+                if self.click(state.click_stage_2, interval=options.click_interval):
                     state.clicked = True
                 state.empty_streak = 0
                 continue
