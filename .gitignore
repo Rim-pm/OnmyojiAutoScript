@@ -277,6 +277,7 @@ oas.bat
 data/frog_oas/
 
 # Local agent workspace (session memory, not part of the project)
+# 上游另有一行 `.workbuddy`（不带斜杠）；`.workbuddy/` 是它的严格超集，取这一条即可
 .workbuddy/
 
 # oasc instance-control runtime state (disable snapshots / log reports)
