@@ -97,20 +97,40 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
             self.I_GI_HOME,      # 队员被遣回庭院 / 大厅，安静等待队长再次邀请
             self.I_GI_EXPLORE,   # 同上，停在探索界面
         ]
-        # 兜底点击的取点范围：整屏减去人工标注的禁区。
-        # 旧的 SAFE_REWARD_CLICK_AREA=(248,143,815,460) 几乎整块落在中央禁区里，
-        # 继续沿用它等于必然点到奖励/立绘，所以 completion 单独放开到整屏，
-        # 再由 excludes 精确挖掉 4 块禁区；其余空白处（左右两侧、底部中间、
-        # 顶部中间）保持可点，符合「禁区之外都可以点」的标注。
-        # 注意：只影响 completion 的兜底点击，success 领奖点击仍使用
-        # SAFE_REWARD_CLICK_AREA（OptionSuccessDefault.click_area 未改）。
-        battle_options['completion'].click_area = (0, 0, 1280, 720)
-        battle_options['completion'].excludes = [
+        # 4 块人工标注禁区：红框内是奖励物品 / 式神立绘 / 各类按钮，点上去会
+        # 把界面点走或弹出无关窗口；红框之外的空白才是可以点的位置。
+        EVO_NOCLICK = [
             'C_EVO_NOCLICK_LEFT_TOP',
             'C_EVO_NOCLICK_RIGHT_TOP',
             'C_EVO_NOCLICK_CENTER',
             'C_EVO_NOCLICK_LEFT_BOTTOM',
         ]
+        # 兜底点击的取点范围：整屏减去人工标注的禁区。
+        # 旧的 SAFE_REWARD_CLICK_AREA=(248,143,815,460) 几乎整块落在中央禁区里，
+        # 继续沿用它等于必然点到奖励/立绘，所以 completion 单独放开到整屏，
+        # 再由 excludes 精确挖掉 4 块禁区；其余空白处（左右两侧、底部中间、
+        # 顶部中间）保持可点，符合「禁区之外都可以点」的标注。
+        battle_options['completion'].click_area = (0, 0, 1280, 720)
+        battle_options['completion'].excludes = EVO_NOCLICK
+
+        # success 领奖点击：原来沿用 SAFE_REWARD_CLICK_AREA，11-13 日志里
+        # reward_exclude_click_1/2 因此 100% 落在中央禁区。改为收敛到「已验收
+        # 安全带」：同期 88 次 completion 禁区外兜底点击全部成功推进，其中
+        # 左条 (x<210) 占 35 次；窗口 (0,140,210,460) 覆盖其中 33 次且完全
+        # 位于 4 块禁区之外，取点面积由 815x460 缩到 210x460（约 -75%）。
+        # excludes 用「追加」而非替换，保留 C_END_1_* 等原有的奖励物品排除位。
+        success_options = battle_options['success']
+        success_options.click_area = (0, 140, 210, 460)
+        success_options.excludes_1 = EVO_NOCLICK + success_options.excludes_1
+        success_options.excludes_2 = EVO_NOCLICK + success_options.excludes_2
+        # 补点节流：默认 interval=1.5 时每轮稳定点 2 次（簇内间隔恒定 1.82s，
+        # 是限流放行节拍而非点错重试）。2.5s 会吃掉动画期间的冗余补点；
+        # 图标真没消失时仍会自动补点，弱网兜底保留。实测跨轮次最小间隔
+        # 11.69s，不会被同名限流计时器误伤下一轮。
+        # 若真机观察到 reward wait timeout 增多，把 click_area 回退成
+        # (0, 0, 1280, 720) 即可复用 completion 那套已验证的整屏减禁区。
+        success_options.click_interval = 2.5
+
         with battle_wait_options(**battle_options):
             match config.evo_zone_config.user_status:
                 case UserStatus.LEADER:
